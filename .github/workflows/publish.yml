@@ -1,0 +1,40 @@
+name: Publish verified DL Messenger
+on:
+  push:
+    branches: [main]
+    paths: ['version.json', 'DL-Messenger.apk', '.github/workflows/publish.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: messenger-public-release
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify package identity, signature and version
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          "$TOOLS/apksigner" verify --print-certs DL-Messenger.apk > "$RUNNER_TEMP/cert"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 6bb4c3e1bca352ad48002f16aac157abab614094ff89797e24fb6c2f722b38d9' "$RUNNER_TEMP/cert"
+          VERSION=$(jq -er '.version' version.json)
+          CODE=$(jq -er '.versionCode' version.json)
+          [[ "$CODE" =~ ^[0-9]+$ && "$VERSION" == "1.$CODE" ]]
+          test "$(sha256sum DL-Messenger.apk | cut -d' ' -f1)" = "$(jq -er '.sha256' version.json)"
+          "$TOOLS/aapt" dump badging DL-Messenger.apk > "$RUNNER_TEMP/info"
+          grep -F "package: name='com.dl.messenger' versionCode='$CODE' versionName='$VERSION'" "$RUNNER_TEMP/info"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - name: Publish APK and update metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "v$VERSION" DL-Messenger.apk version.json --target "$GITHUB_SHA" --latest --title "DL Messenger v$VERSION" --notes "$(jq -r '.notes // "DL Messenger"' version.json)"
+          mkdir -p "$RUNNER_TEMP/check"
+          gh release download "v$VERSION" -D "$RUNNER_TEMP/check"
+          cmp version.json "$RUNNER_TEMP/check/version.json"
+          cmp DL-Messenger.apk "$RUNNER_TEMP/check/DL-Messenger.apk"
