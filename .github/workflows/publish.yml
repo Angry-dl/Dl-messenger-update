@@ -1,4 +1,4 @@
-name: Publish verified DL Messenger
+name: Verify and publish DL Messenger
 on:
   push:
     branches: [main]
@@ -6,35 +6,49 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-concurrency: messenger-public-release
+concurrency:
+  group: messenger-public-release
+  cancel-in-progress: false
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Verify package identity, signature and version
-        shell: bash
+      - name: Check APK signature, package, version and digest
         run: |
           set -euo pipefail
-          TOOLS="$ANDROID_SDK_ROOT/build-tools/35.0.0"
-          "$TOOLS/apksigner" verify --print-certs DL-Messenger.apk > "$RUNNER_TEMP/cert"
+          tools="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          apk=DL-Messenger.apk
+          sha=$(sha256sum "$apk" | cut -d' ' -f1)
+          test "$sha" = "$(jq -er .sha256 version.json)"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/cert"
           grep -Fx 'Signer #1 certificate SHA-256 digest: 6bb4c3e1bca352ad48002f16aac157abab614094ff89797e24fb6c2f722b38d9' "$RUNNER_TEMP/cert"
-          VERSION=$(jq -er '.version' version.json)
-          CODE=$(jq -er '.versionCode' version.json)
-          [[ "$CODE" =~ ^[0-9]+$ && "$VERSION" == "1.$CODE" ]]
-          test "$(sha256sum DL-Messenger.apk | cut -d' ' -f1)" = "$(jq -er '.sha256' version.json)"
-          "$TOOLS/aapt" dump badging DL-Messenger.apk > "$RUNNER_TEMP/info"
-          grep -F "package: name='com.dl.messenger' versionCode='$CODE' versionName='$VERSION'" "$RUNNER_TEMP/info"
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-      - name: Publish APK and update metadata
+          version=$(jq -er .version version.json)
+          code=$(jq -er .versionCode version.json)
+          [[ "$code" =~ ^[0-9]+$ && "$version" = "1.$code" ]]
+          info=$("$tools/aapt" dump badging "$apk" | sed -n '1p')
+          [[ "$info" == "package: name='com.dl.messenger' versionCode='$code' versionName='$version'"* ]]
+          echo "TAG=v$version" >> "$GITHUB_ENV"
+          jq -r '.notes // ""' version.json > "$RUNNER_TEMP/notes"
+      - name: Publish both assets together and check uploaded bytes
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release create "v$VERSION" DL-Messenger.apk version.json --target "$GITHUB_SHA" --latest --title "DL Messenger v$VERSION" --notes "$(jq -r '.notes // "DL Messenger"' version.json)"
-          mkdir -p "$RUNNER_TEMP/check"
-          gh release download "v$VERSION" -D "$RUNNER_TEMP/check"
-          cmp version.json "$RUNNER_TEMP/check/version.json"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "DL Messenger $TAG" --notes-file "$RUNNER_TEMP/notes"
+          fi
+          draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+          if [ "$draft" = true ]; then
+            gh release upload "$TAG" DL-Messenger.apk version.json --clobber
+          fi
+          gh release download "$TAG" --dir "$RUNNER_TEMP/check" -p DL-Messenger.apk -p version.json
           cmp DL-Messenger.apk "$RUNNER_TEMP/check/DL-Messenger.apk"
+          cmp version.json "$RUNNER_TEMP/check/version.json"
+          if [ "$draft" = true ]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
